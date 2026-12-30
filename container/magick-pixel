@@ -1,0 +1,4 @@
+#!/bin/bash
+# magick-pixel <png> <x> <y>: print the pixel's colour as RRGGBB
+set -euo pipefail
+convert "$1" -alpha off -depth 8 -crop "1x1+$2+$3" +repage rgb:- | od -An -tx1 | tr -d ' \n' | tr a-f A-F

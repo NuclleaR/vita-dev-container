@@ -1,0 +1,178 @@
+#!/bin/bash
+# Run a PS Vita app in Vita3K on a virtual display and drive it step by step.
+set -euo pipefail
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: vita-shot <app.vpk> <step>...
+
+Steps run in order:
+  shot:FILE.png   save the screen as a 960x544 PNG
+  key:NAME        press CROSS CIRCLE SQUARE TRIANGLE L R START SELECT, UP DOWN LEFT RIGHT (d-pad),
+                  LUP LDOWN LLEFT LRIGHT (left stick) or RUP RDOWN RLEFT RRIGHT (right stick)
+  tap:X,Y         touch the screen, X 0-959, Y 0-543
+  rtap:X,Y        touch the rear panel behind that point of the screen
+  wait:SECONDS    let the app run
+  burst:N:SECONDS:DIR
+                  N screenshots, SECONDS apart, as DIR/1.png ... DIR/N.png (numbers padded
+                  to the width of N, so they sort); vita-sheet DIR sheet.png shows them all
+
+The app may exit by itself during the last step. If it exits earlier, or crashes, that is an error.
+
+BOOT_WAIT (default 3) is the number of seconds to wait after the app starts.
+UX0, a folder, is used as the memory card (ux0:), so a test can put files there and
+read what the app wrote; without it the card is empty and thrown away.
+VITA_FS, a folder, has more files for the emulated Vita in vs0, sa0, os0, pd0 and ur0, such as
+Sony's firmware or ur0/data/libshacccg.suprx. It is only read.
+EOF
+    exit 2
+}
+
+[[ $# -ge 2 ]] || usage
+app=$1
+shift
+
+# Vita3K's default keyboard bindings, as X key names.
+declare -A keys=(
+    [CROSS]=x [CIRCLE]=c [SQUARE]=z [TRIANGLE]=v [L]=q [R]=e [START]=Return [SELECT]=Shift_R
+    [UP]=Up [DOWN]=Down [LEFT]=Left [RIGHT]=Right
+    [LUP]=w [LDOWN]=s [LLEFT]=a [LRIGHT]=d
+    [RUP]=i [RDOWN]=k [RLEFT]=j [RRIGHT]=l
+)
+
+for step in "$@"; do
+    case $step in
+        shot:?*) ;;
+        key:*) [[ -n ${step#key:} && -n ${keys[${step#key:}]:-} ]] || { echo "vita-shot: unknown key: $step" >&2; exit 2; } ;;
+        tap:*|rtap:*)
+            if ! [[ $step =~ ^r?tap:([0-9]{1,3}),([0-9]{1,3})$ ]] ||
+                (( 10#${BASH_REMATCH[1]} >= 960 || 10#${BASH_REMATCH[2]} >= 544 )); then
+                echo "vita-shot: bad tap: $step" >&2
+                exit 2
+            fi
+            ;;
+        wait:*) [[ $step =~ ^wait:[0-9]+(\.[0-9]+)?$ ]] || { echo "vita-shot: bad wait: $step" >&2; exit 2; } ;;
+        burst:*)
+            if ! [[ $step =~ ^burst:([0-9]+):[0-9]+(\.[0-9]+)?:.+$ ]] || (( 10#${BASH_REMATCH[1]} == 0 )); then
+                echo "vita-shot: bad burst: $step" >&2
+                exit 2
+            fi
+            ;;
+        *) echo "vita-shot: unknown step: $step" >&2; usage ;;
+    esac
+done
+
+[[ -f $app ]] || { echo "vita-shot: no such file: $app" >&2; exit 1; }
+ux0=''
+if [[ -n ${UX0:-} ]]; then
+    mkdir -p "$UX0"
+    ux0=$(cd "$UX0" && pwd)
+fi
+
+HOME=$(mktemp -d)
+export HOME LANG=C.UTF-8
+unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME
+log=$HOME/vita3k.log
+emulator='' xvfb=''
+cleanup() {
+    [[ -z $emulator ]] || kill -9 "$emulator" 2>/dev/null || true
+    [[ -z $xvfb ]] || kill "$xvfb" 2>/dev/null || true
+    rm -rf "$HOME"
+}
+trap cleanup EXIT
+
+# Without async-pipeline-compilation: false, whatever is drawn while its shader compiles is missing.
+mkdir -p "$HOME/.config/Vita3K"
+cat >"$HOME/.config/Vita3K/config.yml" <<'EOF'
+async-pipeline-compilation: false
+show-compile-shaders: false
+validation-layer: false
+discord-rich-presence: false
+check-for-updates-mode: 0
+log-level: 2
+EOF
+
+# The emulator draws system dialogs with the firmware's font, or else with one called arial.ttf.
+mkdir -p "$HOME/.local/share/fonts"
+ln -s /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf "$HOME/.local/share/fonts/arial.ttf"
+
+# The emulated Vita's storage. The memory card is the caller's folder itself. The files of VITA_FS
+# are linked one by one into real folders, so what the app adds next to them is thrown away.
+storage=$HOME/.local/share/Vita3K/Vita3K
+mkdir -p "$storage"
+[[ -z $ux0 ]] || ln -s "$ux0" "$storage/ux0"
+if [[ -n ${VITA_FS:-} ]]; then
+    for part in vs0 sa0 os0 pd0 ur0; do
+        [[ ! -d $VITA_FS/$part ]] || cp -Rs "$(cd "$VITA_FS/$part" && pwd)" "$storage/"
+    done
+fi
+
+# The display is exactly the size of the Vita's screen and of the emulator's window,
+# so nothing needs cropping.
+exec 3<>"$HOME/display"
+Xvfb -displayfd 3 -screen 0 960x544x24 -nolisten tcp >/dev/null 2>&1 &
+xvfb=$!
+for _ in {1..100}; do [[ -s $HOME/display ]] && break; sleep 0.1; done
+[[ -s $HOME/display ]] || { echo "vita-shot: Xvfb did not start" >&2; exit 1; }
+DISPLAY=:$(head -1 "$HOME/display")
+export DISPLAY SDL_VIDEO_DRIVER=x11 SDL_AUDIO_DRIVER=dummy
+
+# Only the CPU renderer, so every machine gives the same picture.
+icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+export VK_DRIVER_FILES=${icds[0]} VK_ICD_FILENAMES=${icds[0]}
+
+/opt/vita3k/AppRun --frontend sdl -B Vulkan "$app" >"$log" 2>&1 &
+emulator=$!
+
+running() { kill -0 "$emulator" 2>/dev/null; }
+
+# The emulator ends a crashed app with "exited with code 0" too; only these lines tell them apart.
+crashed() { grep -qE '\[fault\]: Invalid |, ending the app' "$log"; }
+
+died() {
+    echo "vita-shot: $1:" >&2
+    tail -40 "$log" >&2
+    exit 1
+}
+
+for _ in {1..600}; do
+    grep -q 'Game started: ' "$log" && break
+    running || died "the app did not start, the emulator exited"
+    sleep 0.1
+done
+grep -q 'Game started: ' "$log" || died "the app did not start within 60 s"
+window=$(xdotool search --onlyvisible --class Vita3K | head -1)
+xdotool windowfocus "$window"
+sleep "${BOOT_WAIT:-3}"
+
+for step in "$@"; do
+    ! crashed || died "the app crashed before $step"
+    running || died "the app exited before $step"
+    value=${step#*:}
+    case $step in
+        shot:*) import -window root "$value" ;;
+        key:*)
+            xdotool keydown "${keys[$value]}" sleep 0.15 keyup "${keys[$value]}"
+            sleep 0.5
+            ;;
+        tap:*|rtap:*)
+            button=1
+            [[ $step == tap:* ]] || button=3
+            xdotool mousemove $((10#${value%,*})) $((10#${value#*,})) mousedown $button sleep 0.15 mouseup $button
+            sleep 0.5
+            ;;
+        wait:*) sleep "$value" ;;
+        burst:*)
+            count=${value%%:*} rest=${value#*:}
+            every=${rest%%:*} dir=${rest#*:}
+            mkdir -p "$dir"
+            for ((i = 1; i <= 10#$count; i++)); do
+                import -window root "$dir/$(printf '%0*d' "${#count}" "$i").png"
+                if (( i < 10#$count )); then sleep "$every"; fi
+            done
+            ;;
+    esac
+done
+
+! crashed || died "the app crashed"
+running || grep -q 'The app exited with code 0$' "$log" || died "the app exited with an error"

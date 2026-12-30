@@ -1,0 +1,11 @@
+#!/bin/bash
+# vita-sheet <dir> <sheet.png> [columns]: every PNG in dir on one labelled contact sheet,
+# in name order (vita-shot's burst names sort), so a whole scenario is one picture to look at.
+set -euo pipefail
+[[ $# -ge 2 ]] || { echo "Usage: vita-sheet <dir> <sheet.png> [columns, default 5]" >&2; exit 2; }
+shopt -s nullglob
+shots=("$1"/*.png)
+[[ ${#shots[@]} -gt 0 ]] || { echo "vita-sheet: no PNG files in $1" >&2; exit 1; }
+columns=${3:-5}
+(( ${#shots[@]} < columns )) && columns=${#shots[@]}
+montage -font DejaVu-Sans -label '%f' "${shots[@]}" -tile "${columns}x" -geometry 320x+4+4 "$2"

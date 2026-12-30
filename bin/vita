@@ -1,0 +1,62 @@
+#!/bin/bash
+# Run a command in the vita-dev container with the current directory as /work.
+#
+# Usage: vita <command> [args...]    without a command it opens a shell
+#        vita --build-image          build localhost/vita-dev from this repo's container/
+#
+# CONTAINER_ENGINE  podman or docker; by default podman if it is installed, else docker
+# VITA_IMAGE        the image to run; by default localhost/vita-dev if it was built here,
+#                   else ghcr.io/nucllear/vita-dev:latest (pulled on first use)
+# UX0               a folder under the current directory to use as the memory card (ux0:)
+# VITA_FS           a folder anywhere with Sony's files for the emulator (vs0, sa0, ur0 ...),
+#                   mounted read-only
+# BOOT_WAIT         seconds vita-shot waits after the app starts (default 3)
+set -euo pipefail
+
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+local_image=localhost/vita-dev
+published_image=ghcr.io/nucllear/vita-dev:latest
+
+engine=${CONTAINER_ENGINE:-}
+if [[ -z $engine ]]; then
+    if command -v podman >/dev/null; then engine=podman
+    elif command -v docker >/dev/null; then engine=docker
+    else
+        echo "vita: install podman or docker (or set CONTAINER_ENGINE)" >&2
+        exit 1
+    fi
+fi
+
+if [[ ${1:-} == --build-image ]]; then
+    exec "$engine" build -t "$local_image" -f "$repo/container/Containerfile" "$repo/container"
+fi
+
+firmware=''
+if [[ -n ${VITA_FS:-} ]]; then
+    [[ -d $VITA_FS ]] || { echo "vita: VITA_FS is not a folder: $VITA_FS" >&2; exit 1; }
+    firmware=$(cd "$VITA_FS" && pwd)
+fi
+
+image=${VITA_IMAGE:-}
+if [[ -z $image ]]; then
+    if "$engine" image inspect "$local_image" >/dev/null 2>&1; then
+        image=$local_image
+    else
+        image=$published_image
+        "$engine" image inspect "$image" >/dev/null 2>&1 || "$engine" pull "$image" >&2
+    fi
+fi
+
+args=(run --rm --init)
+[[ -t 0 && -t 1 ]] && args+=(-it)
+# label=disable: no SELinux relabelling of the mounted project.
+args+=(--security-opt label=disable -v "$PWD:/work")
+# Rootless podman maps the container's root to the calling user; docker needs to be told,
+# or every file the build writes belongs to root.
+[[ $engine == docker ]] && args+=(--user "$(id -u):$(id -g)" -e HOME=/tmp)
+[[ -n $firmware ]] && args+=(-v "$firmware:/vita-fs:ro" -e VITA_FS=/vita-fs)
+[[ -n ${UX0:-} ]] && args+=(-e "UX0=$UX0")
+[[ -n ${BOOT_WAIT:-} ]] && args+=(-e "BOOT_WAIT=$BOOT_WAIT")
+[[ $# -eq 0 ]] && set -- bash
+
+exec "$engine" "${args[@]}" "$image" "$@"

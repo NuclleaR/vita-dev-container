@@ -1,0 +1,32 @@
+# PS Vita homebrew toolchain plus a headless emulator.
+# The base is the official VitaSDK image, frozen on a date: such tags are never rewritten.
+FROM docker.io/library/debian:trixie-slim AS downloads
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl
+WORKDIR /dl
+
+# The AppImage and not the plain build, because it brings its own glibc, Qt and SDL:
+# the plain build needs a newer glibc than the VitaSDK image has.
+ARG VITA3K_BUILD=4830
+ARG VITA3K_SHA256=3ca0ea051dcbcf4138659ec0fc83b354ec90d7500aa79ce7e126f77b57142280
+RUN curl -fsSLo vita3k.AppImage "https://github.com/Vita3K/Vita3K-builds/releases/download/${VITA3K_BUILD}/Vita3K-x86_64.AppImage" \
+ && echo "${VITA3K_SHA256}  vita3k.AppImage" | sha256sum -c - \
+ && chmod +x vita3k.AppImage \
+ && ./vita3k.AppImage --appimage-extract >/dev/null \
+ && mkdir /out \
+ && mv AppDir /out/vita3k \
+ && chmod -R a+rX /out/vita3k
+
+FROM docker.io/vitasdk/vitasdk:2026.08-20261228
+LABEL org.opencontainers.image.title="vita-dev" \
+      org.opencontainers.image.source=https://github.com/NuclleaR/vita-dev-container \
+      org.opencontainers.image.description="PS Vita homebrew toolchain (VitaSDK with vita2d, vitaGL, SDL) with a headless Vita3K emulator" \
+      org.opencontainers.image.licenses=MIT
+# mesa-vulkan-drivers has lavapipe, the Vulkan driver that needs no GPU; the AppImage has none.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      fonts-dejavu-core imagemagick just mesa-vulkan-drivers procps xauth xdotool xvfb \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=downloads /out/vita3k /opt/vita3k
+COPY --chmod=755 vita-shot vita-sheet magick-pixel /usr/local/bin/
+
+WORKDIR /work

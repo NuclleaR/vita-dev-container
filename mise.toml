@@ -1,0 +1,18 @@
+[tools]
+shellcheck = "0.12.0"
+actionlint = "1.7.12"
+
+[tasks.image]
+description = "Build the localhost/vita-dev image (podman, or docker if there is no podman)"
+run = "bin/vita --build-image"
+
+[tasks.check]
+description = "Lint the scripts and the CI workflow"
+run = [
+  "shellcheck bin/vita container/vita-shot container/vita-sheet container/magick-pixel tests/*.sh",
+  "actionlint",
+]
+
+[tasks.test]
+description = "Wrapper tests, then build the example, run it in the emulator and check the screenshots"
+run = ["tests/wrapper.sh", "tests/smoke.sh"]
